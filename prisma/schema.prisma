@@ -1,0 +1,238 @@
+// RealHouse data model (v1).
+//
+// Local development uses SQLite so the app runs with no setup. To deploy,
+// switch `provider` to "postgresql" and point DATABASE_URL at Postgres.
+// SQLite has no enums, so enum-like fields are strings; the allowed values
+// live in src/lib/domain.ts.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// Anyone who signs in: agents, buyers, sellers, lenders, title officers.
+model User {
+  id        String   @id @default(cuid())
+  name      String
+  email     String   @unique
+  phone     String?
+  brokerage String?
+  // AGENT | CLIENT | PARTNER (lender, title, inspector)
+  kind      String   @default("AGENT")
+  createdAt DateTime @default(now())
+
+  sidesAsAgent DealSide[]   @relation("SideAgent")
+  memberships  DealMember[]
+  messages     Message[]
+  files        DealFile[]   @relation("FileUploader")
+  notes        PrivateNote[]
+  createdDeals Deal[]       @relation("DealCreator")
+}
+
+// One property moving through one contract. A deal can hold a buyer side,
+// a listing side, or both (two different agents, never dual agency).
+// Everything on this model is shared with everyone on the deal.
+model Deal {
+  id            String    @id @default(cuid())
+  // Short code clients and the other agent type in to join, e.g. "PRS-4821".
+  code          String    @unique
+  address       String
+  city          String
+  state         String    @default("AR")
+  zip           String?
+  mlsNumber     String?
+  // Contract price in whole dollars; list price before a contract exists.
+  price         Int?
+  // PRE_CONTRACT | UNDER_CONTRACT | INSPECTION | APPRAISAL_LOAN | CLEAR_TO_CLOSE | CLOSED
+  stage         String    @default("PRE_CONTRACT")
+  // The day both parties signed. Most deadlines count from here.
+  effectiveDate DateTime?
+  closingDate   DateTime?
+  templateId    String?
+  createdById   String
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  template   DeadlineTemplate? @relation(fields: [templateId], references: [id])
+  createdBy  User              @relation("DealCreator", fields: [createdById], references: [id])
+  sides      DealSide[]
+  members    DealMember[]
+  milestones Milestone[]
+  files      DealFile[]
+  messages   Message[]
+}
+
+// One agent's half of a deal. Commission and notes hang off the side so the
+// other agent never sees them.
+model DealSide {
+  id      String @id @default(cuid())
+  dealId  String
+  // BUYER | LISTING
+  side    String
+  agentId String?
+  // Agent's take-home rate in basis points (300 = 3%). Private to this side.
+  commissionBps   Int?
+  // Brokerage split the agent keeps, in basis points (7000 = 70%). Private.
+  agentSplitBps   Int?
+  createdAt DateTime @default(now())
+
+  deal    Deal          @relation(fields: [dealId], references: [id], onDelete: Cascade)
+  agent   User?         @relation("SideAgent", fields: [agentId], references: [id])
+  members DealMember[]
+  notes   PrivateNote[]
+  files   DealFile[]
+
+  @@unique([dealId, side])
+}
+
+// Who is on a deal and in what role. Clients belong to one side, so their
+// uploads go to that side's agent first.
+model DealMember {
+  id     String  @id @default(cuid())
+  dealId String
+  userId String
+  sideId String?
+  // BUYER_AGENT | LISTING_AGENT | BUYER | SELLER | LENDER | TITLE | INSPECTOR
+  role   String
+  // INVITED | JOINED
+  status    String    @default("INVITED")
+  invitedAt DateTime  @default(now())
+  joinedAt  DateTime?
+
+  deal Deal      @relation(fields: [dealId], references: [id], onDelete: Cascade)
+  user User      @relation(fields: [userId], references: [id])
+  side DealSide? @relation(fields: [sideId], references: [id])
+
+  @@unique([dealId, userId])
+}
+
+// Editable deadline templates, kept as data so other states can be added
+// later without code changes.
+model DeadlineTemplate {
+  id          String  @id @default(cuid())
+  key         String  @unique
+  name        String
+  state       String
+  // PURCHASE | LISTING
+  kind        String
+  description String?
+  // False until a working Arkansas agent confirms the default day counts.
+  daysConfirmed Boolean @default(false)
+
+  steps TemplateStep[]
+  deals Deal[]
+}
+
+model TemplateStep {
+  id         String  @id @default(cuid())
+  templateId String
+  key        String
+  name       String
+  stage      String
+  sortOrder  Int
+  // EFFECTIVE (days after the effective date) | CLOSING (days relative to closing) | NONE
+  anchor     String
+  offsetDays Int?
+  // Who usually does it: BUYER_SIDE | LISTING_SIDE | LENDER | TITLE | BOTH
+  owner      String
+  tip        String?
+  listingTip String?
+  // Newline-separated document names checked off under this step.
+  documents  String  @default("")
+
+  template DeadlineTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+
+  @@unique([templateId, key])
+}
+
+// A dated step on a specific deal. Copied from the template, then editable.
+model Milestone {
+  id            String    @id @default(cuid())
+  dealId        String
+  key           String
+  name          String
+  stage         String
+  sortOrder     Int
+  owner         String
+  tip           String?
+  listingTip    String?
+  dueDate       DateTime?
+  // A proposed date comes from the template; agents confirm it.
+  dateConfirmed Boolean   @default(false)
+  // True when an agent changed the date the template suggested.
+  dateEdited    Boolean   @default(false)
+  completedAt   DateTime?
+  // Shown to clients on their progress view.
+  visibleToClients Boolean @default(true)
+
+  deal      Deal           @relation(fields: [dealId], references: [id], onDelete: Cascade)
+  documents DocumentItem[]
+}
+
+// A checklist line under a milestone. No date of its own.
+model DocumentItem {
+  id          String   @id @default(cuid())
+  milestoneId String
+  name        String
+  sortOrder   Int
+  received    Boolean  @default(false)
+  receivedAt  DateTime?
+  // EVERYONE | AGENTS
+  visibility  String   @default("EVERYONE")
+
+  milestone Milestone @relation(fields: [milestoneId], references: [id], onDelete: Cascade)
+}
+
+// An uploaded file. A client's upload starts as OWN_AGENT and only their
+// agent can widen it.
+model DealFile {
+  id         String   @id @default(cuid())
+  dealId     String
+  uploaderId String
+  // The side the file belongs to (the uploader's side).
+  sideId     String?
+  name       String
+  folder     String   @default("General")
+  storageKey String?
+  sizeBytes  Int?
+  // OWN_AGENT (uploader + their agent) | SIDE (one side's agent and clients)
+  // | AGENTS (both agents) | EVERYONE
+  visibility String   @default("EVERYONE")
+  createdAt  DateTime @default(now())
+
+  deal     Deal      @relation(fields: [dealId], references: [id], onDelete: Cascade)
+  uploader User      @relation("FileUploader", fields: [uploaderId], references: [id])
+  side     DealSide? @relation(fields: [sideId], references: [id])
+}
+
+// The shared updates feed. Messages also go out by email for now.
+model Message {
+  id         String   @id @default(cuid())
+  dealId     String
+  authorId   String
+  body       String
+  // EVERYONE | AGENTS
+  visibility String   @default("EVERYONE")
+  emailedAt  DateTime?
+  createdAt  DateTime @default(now())
+
+  deal   Deal @relation(fields: [dealId], references: [id], onDelete: Cascade)
+  author User @relation(fields: [authorId], references: [id])
+}
+
+// Notes only the agent on one side can read. Never shown to clients or the
+// other agent.
+model PrivateNote {
+  id        String   @id @default(cuid())
+  sideId    String
+  authorId  String
+  body      String
+  createdAt DateTime @default(now())
+
+  side   DealSide @relation(fields: [sideId], references: [id], onDelete: Cascade)
+  author User     @relation(fields: [authorId], references: [id])
+}
